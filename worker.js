@@ -2911,18 +2911,21 @@ var require_js_yaml = __commonJS({
   }
 });
 
-// src/index.js
+// src/index.js     主函数fetch
 init_modules_watch_stub();
 var yaml = require_js_yaml();
 var src_default = {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const host = url.origin;
+    const host = url.origin;        // 当前服务地址
     const frontendUrl = 'https://raw.githubusercontent.com/bulianglin/psub/main/frontend.html';
-    const SUB_BUCKET = env.SUB_BUCKET;
+    const SUB_BUCKET = env.SUB_BUCKET;    // 云端对象存储（R2 or KV）
     let backend = env.BACKEND.replace(/(https?:\/\/[^/]+).*$/, "$1");
     const subDir = "subscription";
+
     const pathSegments = url.pathname.split("/").filter((segment) => segment.length > 0);
+
+    // 首页请求 → 返回前端 HTML 页面
     if (pathSegments.length === 0) {
       const response = await fetch(frontendUrl);
       if (response.status !== 200) {
@@ -2936,13 +2939,14 @@ var src_default = {
           'Content-Type': 'text/html',
         },
       });
-    } else if (pathSegments[0] === subDir) {
+    } else if (pathSegments[0] === subDir) {      // 访问订阅内容，如 /subscription/xxxx
       const key = pathSegments[pathSegments.length - 1];
       const object = await SUB_BUCKET.get(key);
       const object_headers = await SUB_BUCKET.get(key + "_headers");
       if (object === null)
         return new Response("Not Found", { status: 404 });
       if ("R2Bucket" === SUB_BUCKET.constructor.name) {
+        // 判断是 R2 还是 KV
         const headers = object_headers ? new Headers(await object_headers.json()) : new Headers({ "Content-Type": "text/plain;charset=UTF-8" });
         return new Response(object.body, { headers });
       } else {
@@ -2951,15 +2955,24 @@ var src_default = {
       }
     }
 
+    // 处理 ?url=xxxxx 参数的订阅链接
     const urlParam = url.searchParams.get("url");
     if (!urlParam)
       return new Response("Missing URL parameter", { status: 400 });
+
+    // 可选后端切换参数 ?bd=https://xxx
     const backendParam = url.searchParams.get("bd");
     if (backendParam && /^(https?:\/\/[^/]+)[.].+$/g.test(backendParam))
       backend = backendParam.replace(/(https?:\/\/[^/]+).*$/, "$1");
+    
+    // 用于替换/恢复 server 与密码
     const replacements = {};
+    // 最终用于组装的 URI 链接
     const replacedURIs = [];
+    // 上传到 SUB_BUCKET 的 key
     const keys = [];
+
+    // 处理 YAML 类型的 clash 配置（proxies: 开头）
     if (urlParam.startsWith("proxies:")) {
       const { format, data } = parseData(urlParam.replace(/\|/g, "\r\n"));
       if ("yaml" === format) {
@@ -2972,12 +2985,14 @@ var src_default = {
         }
       }
     } else {
+      // 处理多个链接或 base64 格式
       const urlParts = urlParam.split("|").filter((part) => part.trim() !== "");
       if (urlParts.length === 0)
         return new Response("There are no valid links", { status: 400 });
       let response, parsedObj;
       for (const url2 of urlParts) {
         const key = generateRandomStr(11);
+        // 若是 http/https 链接，远程拉取
         if (url2.startsWith("https://") || url2.startsWith("http://")) {
           response = await fetch(url2, {
             method: request.method,
@@ -2992,13 +3007,14 @@ var src_default = {
           keys.push(key);
         } else {
           parsedObj = parseData(url2);
-        }
+        }      // 处理各种协议
         if (/^(ssr?|vmess1?|trojan|vless|hysteria):\/\//.test(url2)) {
           const newLink = replaceInUri(url2, replacements, false);
           if (newLink)
             replacedURIs.push(newLink);
           continue;
         } else if ("base64" === parsedObj.format) {
+          // base64 批量链接替换
           const links = parsedObj.data.split(/\r?\n/).filter((link) => link.trim() !== "");
           const newLinks = [];
           for (const link of links) {
@@ -3022,13 +3038,17 @@ var src_default = {
         }
       }
     }
+
+    // 将替换后的链接拼成一个新订阅 url 参数
     const newUrl = replacedURIs.join("|");
     url.searchParams.set("url", newUrl);
     const modifiedRequest = new Request(backend + url.pathname + url.search, request);
     const rpResponse = await fetch(modifiedRequest);
+    // 使用完就清理 SUB_BUCKET 中的缓存
     for (const key of keys) {
       await SUB_BUCKET.delete(key);
     }
+    // 返回结果：如果是 base64 格式，继续反向恢复混淆内容
     if (rpResponse.status === 200) {
       const plaintextData = await rpResponse.text();
       try {
