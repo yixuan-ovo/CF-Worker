@@ -2911,21 +2911,18 @@ var require_js_yaml = __commonJS({
   }
 });
 
-// src/index.js     主函数fetch
+// src/index.js
 init_modules_watch_stub();
 var yaml = require_js_yaml();
 var src_default = {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const host = url.origin;        // 当前服务地址
+    const host = url.origin;
     const frontendUrl = 'https://raw.githubusercontent.com/bulianglin/psub/main/frontend.html';
-    const SUB_BUCKET = env.SUB_BUCKET;    // 云端对象存储（R2 or KV）
+    const SUB_BUCKET = env.SUB_BUCKET;
     let backend = env.BACKEND.replace(/(https?:\/\/[^/]+).*$/, "$1");
     const subDir = "subscription";
-
     const pathSegments = url.pathname.split("/").filter((segment) => segment.length > 0);
-
-    // 首页请求 → 返回前端 HTML 页面
     if (pathSegments.length === 0) {
       const response = await fetch(frontendUrl);
       if (response.status !== 200) {
@@ -2939,14 +2936,13 @@ var src_default = {
           'Content-Type': 'text/html',
         },
       });
-    } else if (pathSegments[0] === subDir) {      // 访问订阅内容，如 /subscription/xxxx
+    } else if (pathSegments[0] === subDir) {
       const key = pathSegments[pathSegments.length - 1];
       const object = await SUB_BUCKET.get(key);
       const object_headers = await SUB_BUCKET.get(key + "_headers");
       if (object === null)
         return new Response("Not Found", { status: 404 });
       if ("R2Bucket" === SUB_BUCKET.constructor.name) {
-        // 判断是 R2 还是 KV
         const headers = object_headers ? new Headers(await object_headers.json()) : new Headers({ "Content-Type": "text/plain;charset=UTF-8" });
         return new Response(object.body, { headers });
       } else {
@@ -2955,24 +2951,16 @@ var src_default = {
       }
     }
 
-    // 处理 ?url=xxxxx 参数的订阅链接
     const urlParam = url.searchParams.get("url");
+    console.log('URL param:', urlParam);
     if (!urlParam)
       return new Response("Missing URL parameter", { status: 400 });
-
-    // 可选后端切换参数 ?bd=https://xxx
     const backendParam = url.searchParams.get("bd");
     if (backendParam && /^(https?:\/\/[^/]+)[.].+$/g.test(backendParam))
       backend = backendParam.replace(/(https?:\/\/[^/]+).*$/, "$1");
-    
-    // 用于替换/恢复 server 与密码
     const replacements = {};
-    // 最终用于组装的 URI 链接
     const replacedURIs = [];
-    // 上传到 SUB_BUCKET 的 key
     const keys = [];
-
-    // 处理 YAML 类型的 clash 配置（proxies: 开头）
     if (urlParam.startsWith("proxies:")) {
       const { format, data } = parseData(urlParam.replace(/\|/g, "\r\n"));
       if ("yaml" === format) {
@@ -2985,36 +2973,93 @@ var src_default = {
         }
       }
     } else {
-      // 处理多个链接或 base64 格式
       const urlParts = urlParam.split("|").filter((part) => part.trim() !== "");
       if (urlParts.length === 0)
         return new Response("There are no valid links", { status: 400 });
       let response, parsedObj;
       for (const url2 of urlParts) {
         const key = generateRandomStr(11);
-        // 若是 http/https 链接，远程拉取
         if (url2.startsWith("https://") || url2.startsWith("http://")) {
-          response = await fetch(url2, {
-            method: request.method,
-            headers: request.headers,
-            redirect: 'follow', // https://developers.cloudflare.com/workers/runtime-apis/request#constructor
-          });
-          if (!response.ok)
+          try {
+            // 添加超时控制，避免单个订阅请求太久
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 15000); // 15秒超时
+            
+            // 先尝试原始URL
+            let urlToFetch = url2;
+            const fetchOptions = {
+              method: 'GET',
+              redirect: 'follow',
+              signal: controller.signal
+            };
+            
+            console.log(`Fetching URL: ${urlToFetch}`);
+            try {
+              const urlObj = new URL(urlToFetch);
+              const host = urlObj.hostname;
+              const isIPv4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+              const isLocalhost = host === 'localhost' || host === '::1';
+              const isIPv6 = host.includes(':');
+              // 简易判断常见本地/私网 IPv6 前缀：::1, fc/fd, fe80
+              const isIPv6Local = isIPv6 && (/^(::1)$/i.test(host) || /^(fc|fd|fe80)/i.test(host));
+              const isIPAddress = isIPv4 || isIPv6Local || isLocalhost;
+
+              // 仅当目标是 IP/本地时才走 relay
+              if (isIPAddress) {
+                const relayUrl = `https://relay.yixr.uno/?target=${encodeURIComponent(urlToFetch)}`;
+                console.log(`Detected IP source, using relay: ${relayUrl}`);
+                response = await fetch(relayUrl, fetchOptions);
+              } else {
+                // 域名直接 fetch，不走 relay
+                response = await fetch(urlToFetch, fetchOptions);
+              }
+
+              clearTimeout(timeoutId);
+            } catch (err) {
+              clearTimeout(timeoutId);
+              console.error(`Fetch error for ${urlToFetch}:`, err);
+              throw err;
+            }
+
+            console.log(`Response status: ${response.status}`);
+            if (!response.ok) {
+              console.error(`Failed to fetch ${url2}, status: ${response.status}`);
+              continue;
+            }
+            const plaintextData = await response.text();
+            console.log(`Fetched data length: ${plaintextData.length}, first 200 chars: ${plaintextData.substring(0, 200)}`);
+            parsedObj = parseData(plaintextData);
+            console.log(`Parsed format: ${parsedObj.format}`);
+            // 仅白名单必要头部，避免敏感或冗余头
+            const headerWhitelist = [
+              'content-type',
+              'content-encoding',
+              'content-disposition',
+              'cache-control',
+              'etag'
+            ];
+            const safeHeaders = {};
+            for (const name of headerWhitelist) {
+              const v = response.headers.get(name);
+              if (v) safeHeaders[name] = v;
+            }
+            await SUB_BUCKET.put(key + "_headers", JSON.stringify(safeHeaders));
+            keys.push(key);
+          } catch (fetchError) {
+            // 单个订阅失败不影响其他订阅
+            console.error(`Failed to fetch ${url2}:`, fetchError.message);
+            console.error('Error details:', fetchError);
             continue;
-          const plaintextData = await response.text();
-          parsedObj = parseData(plaintextData);
-          await SUB_BUCKET.put(key + "_headers", JSON.stringify(Object.fromEntries(response.headers)));
-          keys.push(key);
+          }
         } else {
           parsedObj = parseData(url2);
-        }      // 处理各种协议
+        }
         if (/^(ssr?|vmess1?|trojan|vless|hysteria):\/\//.test(url2)) {
           const newLink = replaceInUri(url2, replacements, false);
           if (newLink)
             replacedURIs.push(newLink);
           continue;
         } else if ("base64" === parsedObj.format) {
-          // base64 批量链接替换
           const links = parsedObj.data.split(/\r?\n/).filter((link) => link.trim() !== "");
           const newLinks = [];
           for (const link of links) {
@@ -3035,20 +3080,56 @@ var src_default = {
             keys.push(key);
             replacedURIs.push(`${host}/${subDir}/${key}`);
           }
+        } else {
+          console.error(`Unknown format for URL ${url2}: format=${parsedObj.format}`);
+          // 对于未知格式，检查是否是纯文本节点链接
+          const data = typeof parsedObj.data === 'string' ? parsedObj.data : JSON.stringify(parsedObj.data);
+          if (data && data.trim().length > 0) {
+            // 尝试将其作为纯文本节点链接处理（每行一个）
+            const links = data.split(/\r?\n/).filter((link) => link.trim() !== "");
+            if (links.length > 0 && /^(ssr?|vmess1?|trojan|vless|hysteria):\/\//.test(links[0])) {
+              // 这看起来是多行节点链接
+              const newLinks = [];
+              for (const link of links) {
+                const newLink = replaceInUri(link, replacements, false);
+                if (newLink)
+                  newLinks.push(newLink);
+              }
+              if (newLinks.length > 0) {
+                const replacedData = newLinks.join("\r\n");
+                await SUB_BUCKET.put(key, replacedData);
+                keys.push(key);
+                replacedURIs.push(`${host}/${subDir}/${key}`);
+              }
+            } else {
+              // 原样存储
+              await SUB_BUCKET.put(key, data);
+              keys.push(key);
+              replacedURIs.push(`${host}/${subDir}/${key}`);
+            }
+          }
         }
       }
     }
-
-    // 将替换后的链接拼成一个新订阅 url 参数
+    console.log(`Processed ${replacedURIs.length} subscription links`);
     const newUrl = replacedURIs.join("|");
-    url.searchParams.set("url", newUrl);
-    const modifiedRequest = new Request(backend + url.pathname + url.search, request);
+    console.log('New URL:', newUrl);
+    if (!newUrl) {
+      return new Response("Failed to fetch any subscription links or no valid links found", { status: 400 });
+    }
+    // 保留所有原始参数并更新 url 参数
+    const searchParams = new URLSearchParams(url.search);
+    searchParams.set("url", newUrl);
+    // 移除 bd 参数（如果有），因为后端地址已经确定
+    searchParams.delete("bd");
+    const backendUrl = backend + url.pathname + "?" + searchParams.toString();
+    console.log('Backend URL:', backendUrl);
+    const modifiedRequest = new Request(backendUrl, request);
     const rpResponse = await fetch(modifiedRequest);
-    // 使用完就清理 SUB_BUCKET 中的缓存
+    console.log('Backend response status:', rpResponse.status);
     for (const key of keys) {
       await SUB_BUCKET.delete(key);
     }
-    // 返回结果：如果是 base64 格式，继续反向恢复混淆内容
     if (rpResponse.status === 200) {
       const plaintextData = await rpResponse.text();
       try {
@@ -3063,8 +3144,13 @@ var src_default = {
         const replacedBase64Data = btoa(newLinks.join("\r\n"));
         return new Response(replacedBase64Data, rpResponse);
       } catch (base64Error) {
+        const keys = Object.keys(replacements);
+        if (keys.length === 0) {
+          return new Response(plaintextData, rpResponse);
+        }
+        const escaped = keys.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
         const result = plaintextData.replace(
-          new RegExp(Object.keys(replacements).join("|"), "g"),
+          new RegExp(escaped.join("|"), "g"),
           (match) => replacements[match] || match
         );
         return new Response(result, rpResponse);
@@ -3171,7 +3257,7 @@ function replaceVmess(link, replacements, isRecovery) {
 }
 function replaceSS(link, replacements, isRecovery) {
   const randomPassword = generateRandomStr(12);
-  const randomDomain = randomPassword + ".com";
+  const randomDomain = generateRandomStr(10) + ".com";
   let replacedString;
   let tempLink = link.slice("ss://".length).split("#")[0];
   if (tempLink.includes("@")) {
@@ -3247,7 +3333,7 @@ function replaceYAML(yamlObj, replacements) {
   }
   yamlObj.proxies.forEach((proxy) => {
     const randomPassword = generateRandomStr(12);
-    const randomDomain = randomPassword + ".com";
+    const randomDomain = generateRandomStr(10) + ".com";
     const originalServer = proxy.server;
     proxy.server = randomDomain;
     replacements[randomDomain] = originalServer;
@@ -3273,7 +3359,11 @@ function urlSafeBase64Decode(input) {
   return atob(padded.replace(/-/g, "+").replace(/_/g, "/"));
 }
 function generateRandomStr(len) {
-  return Math.random().toString(36).substring(2, len);
+  let out = "";
+  while (out.length < len) {
+    out += Math.random().toString(36).slice(2);
+  }
+  return out.slice(0, len);
 }
 function generateRandomUUID() {
   return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) {
@@ -3283,14 +3373,33 @@ function generateRandomUUID() {
   });
 }
 function parseData(data) {
+  // 优先识别明显的 YAML
   try {
-    return { format: "base64", data: urlSafeBase64Decode(data) };
-  } catch (base64Error) {
-    try {
+    if ((/(^|\n)\s*proxies\s*:/).test(data)) {
       return { format: "yaml", data: yaml.load(data) };
-    } catch (yamlError) {
-      return { format: "unknown", data };
     }
+  } catch (_) {}
+
+  // 检查是否可能是 Base64（URL-safe 或标准）
+  const cleaned = data.replace(/\s/g, "");
+  const isUrlSafeB64 = /^[A-Za-z0-9\-_]+={0,2}$/.test(cleaned) && cleaned.length % 4 === 0;
+  const isStdB64 = /^[A-Za-z0-9\+/]+={0,2}$/.test(cleaned) && cleaned.length % 4 === 0;
+  if (isUrlSafeB64) {
+    try {
+      return { format: "base64", data: urlSafeBase64Decode(cleaned) };
+    } catch (_) {}
+  }
+  if (isStdB64) {
+    try {
+      return { format: "base64", data: atob(cleaned) };
+    } catch (_) {}
+  }
+
+  // 尝试 YAML 解析（宽松）
+  try {
+    return { format: "yaml", data: yaml.load(data) };
+  } catch (_) {
+    return { format: "unknown", data };
   }
 }
 function cReplace(match, ...replacementPairs) {
